@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -59,13 +60,21 @@ func searchOne(st *store.Store, q req) (*store.SearchResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 旧版 MCP 桥把 min_rel 发成字符串。json.Number 同时兼容数字和数字字符串。
+	var minRel float64
+	if q.MinRel != "" {
+		minRel, err = q.MinRel.Float64()
+		if err != nil || math.IsNaN(minRel) || minRel < 0 || minRel > 1 {
+			return nil, errors.New("min_rel 必须在 0 到 1 之间")
+		}
+	}
 	writers := q.Writers
 	if q.Writer != "" {
 		writers = append(writers, q.Writer)
 	}
 	return st.Search(store.SearchOpts{Q: q.Q, Limit: q.Limit, Kind: q.Kind, Tag: q.Tag, Topic: q.TopicPrefix,
 		History: q.History, Explain: q.Explain, Caller: q.Caller, Since: since, Until: until, NoFold: q.NoFold,
-		MinRel: q.MinRel, Verified: q.VerifiedM, Writers: writers, ExcludeWriters: q.ExcludeWr})
+		MinRel: minRel, Verified: q.VerifiedM, Writers: writers, ExcludeWriters: q.ExcludeWr})
 }
 
 // 只读接口：经网关的浏览器页面也能用；其余接口在 HTTP 上要令牌。
@@ -156,7 +165,7 @@ type req struct {
 	Since       string          `json:"since"` // 2026-11-01 / 2026-11-01 08:00:00 / 7d / 24h
 	Until       string          `json:"until"`
 	NoFold      bool            `json:"no_fold"`
-	MinRel      float64         `json:"min_rel"`         // search：相关度门槛 0-1
+	MinRel      json.Number     `json:"min_rel"`         // search：相关度门槛 0-1
 	VerifiedM   string          `json:"verified"`        // search：only（不要未核实的）/ first（未核实的排后面）
 	Writers     []string        `json:"writers"`         // search：只要这些写入方的（GET 用 writer=a,b）
 	ExcludeWr   []string        `json:"exclude_writers"` // search：不要这些写入方的（GET 用 exclude_writer=a,b）
@@ -260,8 +269,8 @@ func parseReq(r *http.Request, op string) (*req, error) {
 	if x := v.Get("exclude_writer"); x != "" {
 		q.ExcludeWr = []string{x}
 	}
-	if x, err := strconv.ParseFloat(v.Get("min_rel"), 64); err == nil {
-		q.MinRel = x
+	if x := v.Get("min_rel"); x != "" {
+		q.MinRel = json.Number(x)
 	}
 	if x, err := strconv.ParseInt(v.Get("after"), 10, 64); err == nil {
 		q.After = x

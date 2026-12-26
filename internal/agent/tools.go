@@ -11,13 +11,15 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
 // Param 一个工具参数。
 type Param struct {
 	Name     string
-	Type     string // string / integer / boolean / array
+	Type     string // string / integer / number / boolean / array
 	Items    string // array 的元素类型
 	Desc     string
 	Required bool
@@ -315,6 +317,16 @@ func (t *Tool) Args(raw json.RawMessage) (map[string]any, error) {
 			continue
 		}
 		switch p.Type {
+		case "number":
+			// MCP 可能传数值，也可能传数字字符串，向后端统一发送 JSON 数值。
+			n, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(v)), 64)
+			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+				return nil, fmt.Errorf("参数 %s 要是有限数字", p.Name)
+			}
+			if p.Name == "min_rel" && (n < 0 || n > 1) {
+				return nil, fmt.Errorf("min_rel 必须在 0 到 1 之间")
+			}
+			out[p.Name] = n
 		case "integer":
 			switch x := v.(type) {
 			case float64:

@@ -49,3 +49,15 @@ func TestSearchNewParams(t *testing.T) {
 	}
 	t.Log(w.Body.String()[:200])
 }
+
+func TestLegacySearchThreshold(t *testing.T) {
+	h := newSrv(t).mux
+	for _, v := range []string{`"0.3"`, `0.3`, `0`, `1`, `"NaN"`, `-1`, `1.01`} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/search", strings.NewReader(`{"q":"hello","min_rel":`+v+`}`)))
+		valid := v == `"0.3"` || v == "0.3" || v == "0" || v == "1"
+		if (w.Code == 200) != valid {
+			t.Errorf("min_rel=%s status=%d", v, w.Code)
+		}
+	}
+}
