@@ -654,13 +654,13 @@ func (s *Store) Import(r io.Reader) (*ImportReport, error) {
 			continue
 		}
 		rep.SelfChecked++
-		// 用主题限定范围 + 正文开头去查，主题被很多条共用时也能定位到自己
+		// 自检要找回每个历史版本。展示用的近似折叠会把正确命中的版本挤出前 50 条。
 		rs := []rune(e.Body)
 		if len(rs) > 24 {
 			rs = rs[:24]
 		}
 		q := string(rs)
-		sr, err := s.search(SearchOpts{Q: q, Topic: e.Topic, Limit: 50, History: true, NoCache: true})
+		sr, err := s.search(SearchOpts{Q: q, Topic: e.Topic, Limit: 50, History: true, NoCache: true, NoFold: true})
 		found := false
 		if err == nil {
 			for _, hh := range sr.Hits {
