@@ -32,7 +32,7 @@ if [ ! -f $ENVF ]; then
   printf 'L5_TOKEN=%s\nL5_WATCH_AT=10:17\nL5_NOTIFY_URL=\nTZ=Asia/Shanghai\n' "$TOKEN" > $ENVF
   chmod 0600 $ENVF
   echo "已创建 $ENVF"
-  echo "【写入令牌】L5_TOKEN=$TOKEN   （远程机器人写入时要带；本机走 socket 不需要）"
+  echo "远程写入令牌保存在 $ENVF"
 else
   echo "已存在，保留原值（令牌见 $ENVF）"
 fi
@@ -43,7 +43,11 @@ systemctl daemon-reload
 ln -sfn $REL $APP/current
 rollback() {
   echo "!! 失败，回滚"; systemctl stop $ID || true
-  [ -n "$PREV" ] && ln -sfn "$PREV" $APP/current && systemctl start $ID || true
+  if [ -n "$PREV" ] && [ -x "$PREV/l5" ]; then
+    ln -sfn "$PREV" $APP/current
+    install -o root -g root -m 0755 "$PREV/l5" /usr/local/bin/l5
+    systemctl start $ID
+  fi
   exit 1; }
 systemctl enable $ID.service >/dev/null
 systemctl restart $ID.service || { journalctl -u $ID -n 30 --no-pager; tail -n 30 $LOG/l5mem.log; rollback; }
@@ -59,9 +63,17 @@ fi
 id rffanlab >/dev/null 2>&1 && usermod -aG $ID rffanlab || true
 
 echo "== 6/7 Nginx 网关"
-install -o root -g root -m 0644 $REL/deploy/nginx-l5mem.conf /etc/nginx/sites-available/e5-l5mem.conf
-ln -sfn /etc/nginx/sites-available/e5-l5mem.conf /etc/nginx/sites-enabled/e5-l5mem.conf
-nginx -t && systemctl reload nginx.service
+# 线上网关单独维护，升级程序不能把现有接入策略改回模板。
+if [ -e /etc/nginx/sites-enabled/e5-l5mem.conf ]; then
+  echo "保留现有 L5 nginx 配置"
+  nginx -t
+else
+  if [ ! -e /etc/nginx/sites-available/e5-l5mem.conf ]; then
+    install -o root -g root -m 0644 $REL/deploy/nginx-l5mem.conf /etc/nginx/sites-available/e5-l5mem.conf
+  fi
+  ln -sfn /etc/nginx/sites-available/e5-l5mem.conf /etc/nginx/sites-enabled/e5-l5mem.conf
+  nginx -t && systemctl reload nginx.service
+fi
 
 echo "== 7/7 注册到 E5 Manager"
 code=$(curl -sS -o $WORK/reg.out -w '%{http_code}' -X POST http://127.0.0.1:18090/api/registry/services \

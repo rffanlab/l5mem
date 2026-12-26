@@ -36,6 +36,6 @@ Remove-Item $tgz -Force -ErrorAction SilentlyContinue
 if ($rc -eq 0) {
   Write-Host ""
   Write-Host "部署完成。网页 http://192.168.1.158:9110/   命令行：在 158 上直接用 l5 或 memo（例如 memo search 订阅）" -ForegroundColor Green
-  Write-Host "远程写入令牌在 158 的 /etc/e5-runtime/l5mem.env（L5_TOKEN），首次部署时上面也打印了。"
+  Write-Host "远程写入令牌在 158 的 /etc/e5-runtime/l5mem.env（L5_TOKEN）。"
 } else { Write-Host "部署失败，见上面的输出" -ForegroundColor Red }
 Stop-Transcript | Out-Null

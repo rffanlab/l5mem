@@ -274,33 +274,62 @@ type exportRuling struct {
 	AtE    int64  `json:"at_epoch"`
 }
 
-func (s *Store) allWitnesses() (map[int64][]exportWitness, map[int64]*exportRuling) {
+func allWitnesses(tx *sql.Tx) (map[int64][]exportWitness, map[int64]*exportRuling, error) {
 	ws := map[int64][]exportWitness{}
-	if rows, err := s.db.Query(`SELECT eid,src,url,caller,official,at_epoch FROM witnesses ORDER BY eid, at_epoch`); err == nil {
+	if rows, err := tx.Query(`SELECT eid,src,url,caller,official,at_epoch FROM witnesses ORDER BY eid, at_epoch`); err == nil {
 		for rows.Next() {
 			var id int64
 			var w exportWitness
-			rows.Scan(&id, &w.Src, &w.URL, &w.Caller, &w.Official, &w.At)
+			if err := rows.Scan(&id, &w.Src, &w.URL, &w.Caller, &w.Official, &w.At); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
 			ws[id] = append(ws[id], w)
 		}
-		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		return nil, nil, err
 	}
 	rs := map[int64]*exportRuling{}
-	if rows, err := s.db.Query(`SELECT eid,ruling,by,note,url,at,at_epoch FROM rulings`); err == nil {
+	if rows, err := tx.Query(`SELECT eid,ruling,by,note,url,at,at_epoch FROM rulings`); err == nil {
 		for rows.Next() {
 			var id int64
 			var r exportRuling
-			rows.Scan(&id, &r.Ruling, &r.By, &r.Note, &r.URL, &r.At, &r.AtE)
+			if err := rows.Scan(&id, &r.Ruling, &r.By, &r.Note, &r.URL, &r.At, &r.AtE); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
 			rs[id] = &r
 		}
-		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		return nil, nil, err
 	}
-	return ws, rs
+	return ws, rs, nil
 }
 
 func (s *Store) Export(w io.Writer) (int, string, error) {
-	wits, ruls := s.allWitnesses()
-	rows, err := s.db.Query(`SELECT ` + entryCols + `,volatility_explicit,COALESCE(last_verified_epoch,0) FROM entries ORDER BY id`)
+	// 只读连接使用延迟事务，所有表来自同一个 WAL 快照，慢速导出也不占写锁。
+	s.FlushHits()
+	db, err := sql.Open("sqlite3", "file:"+s.path+"?mode=ro&_busy_timeout=10000")
+	if err != nil {
+		return 0, "", err
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, "", err
+	}
+	defer tx.Rollback()
+	wits, ruls, err := allWitnesses(tx)
+	if err != nil {
+		return 0, "", err
+	}
+	rows, err := tx.Query(`SELECT ` + entryCols + `,volatility_explicit,COALESCE(last_verified_epoch,0) FROM entries ORDER BY id`)
 	if err != nil {
 		return 0, "", err
 	}
@@ -347,11 +376,28 @@ func (s *Store) Export(w io.Writer) (int, string, error) {
 		}
 		n++
 	}
-	// 同义词组也一起导出（不计入指纹：指纹只管记忆本身）
-	for _, g := range s.Aliases() {
-		if err := enc.Encode(map[string]any{"alias_group": g.Canon, "names": g.Names}); err != nil {
+	if err := rows.Err(); err != nil {
+		return n, "", err
+	}
+	groups, err := tx.Query(`SELECT canon,json_group_array(name) FROM aliases GROUP BY canon ORDER BY canon`)
+	if err != nil {
+		return n, "", err
+	}
+	defer groups.Close()
+	for groups.Next() {
+		var canon, names string
+		if err := groups.Scan(&canon, &names); err != nil {
 			return n, "", err
 		}
+		if err := enc.Encode(map[string]any{"alias_group": canon, "names": json.RawMessage(names)}); err != nil {
+			return n, "", err
+		}
+	}
+	if err := groups.Err(); err != nil {
+		return n, "", err
+	}
+	if err := exportTables(tx, enc); err != nil {
+		return n, "", err
 	}
 	return n, hex.EncodeToString(h.Sum(nil)), bw.Flush()
 }
@@ -370,16 +416,17 @@ func fingerprint(h io.Writer, id int64, kind, topic, body, tags, source, created
 func normTags(t string) string { return strings.Join(splitTags(t), ",") }
 
 type ImportReport struct {
-	Aliases     int      `json:"aliases,omitempty"` // 导入的同义词组
-	Read        int      `json:"read"`
-	Inserted    int      `json:"inserted"`
-	Skipped     int      `json:"skipped_existing"`
-	Fingerprint string   `json:"fingerprint"`
-	Verified    bool     `json:"verified"`
-	SelfFind    int      `json:"self_find_ok"`
-	SelfChecked int      `json:"self_checked"`
-	InsertMs    float64  `json:"insert_ms"`
-	Problems    []string `json:"problems"`
+	Restored    map[string]int `json:"restored,omitempty"`
+	Aliases     int            `json:"aliases,omitempty"` // 导入的同义词组
+	Read        int            `json:"read"`
+	Inserted    int            `json:"inserted"`
+	Skipped     int            `json:"skipped_existing"`
+	Fingerprint string         `json:"fingerprint"`
+	Verified    bool           `json:"verified"`
+	SelfFind    int            `json:"self_find_ok"`
+	SelfChecked int            `json:"self_checked"`
+	InsertMs    float64        `json:"insert_ms"`
+	Problems    []string       `json:"problems"`
 }
 
 type importRec struct {
@@ -429,18 +476,29 @@ func (s *Store) Import(r io.Reader) (*ImportReport, error) {
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	var recs []importRec
 	var aliasLines [][]string
+	var extra []backupRow
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, `{"alias_group"`) {
-			var g struct {
-				Names []string `json:"names"`
+		var aux struct {
+			backupRow
+			Canon string   `json:"alias_group"`
+			Names []string `json:"names"`
+		}
+		if err := json.Unmarshal([]byte(line), &aux); err != nil {
+			return nil, fmt.Errorf("备份行无法解析：%w", err)
+		}
+		if aux.Table != "" {
+			extra = append(extra, aux.backupRow)
+			continue
+		}
+		if aux.Canon != "" {
+			if len(aux.Names) == 0 {
+				return nil, fmt.Errorf("同义词组缺少名称")
 			}
-			if json.Unmarshal([]byte(line), &g) == nil && len(g.Names) > 1 {
-				aliasLines = append(aliasLines, g.Names)
-			}
+			aliasLines = append(aliasLines, append([]string{aux.Canon}, aux.Names...))
 			continue
 		}
 		var rec importRec
@@ -526,23 +584,52 @@ func (s *Store) Import(r io.Reader) (*ImportReport, error) {
 			return nil, err
 		}
 		for _, w := range x.Witnesses {
-			tx.Exec(`INSERT OR IGNORE INTO witnesses(eid,src,url,caller,official,at_epoch) VALUES(?,?,?,?,?,?)`,
-				id, w.Src, w.URL, w.Caller, w.Official, w.At)
+			if _, err := tx.Exec(`INSERT INTO witnesses(eid,src,url,caller,official,at_epoch) VALUES(?,?,?,?,?,?)`,
+				id, w.Src, w.URL, w.Caller, w.Official, w.At); err != nil {
+				tx.Rollback()
+				s.wmu.Unlock()
+				return nil, err
+			}
 		}
 		if r := x.Ruling; r != nil {
-			tx.Exec(`INSERT OR REPLACE INTO rulings(eid,ruling,by,note,url,at,at_epoch) VALUES(?,?,?,?,?,?,?)`,
-				id, r.Ruling, r.By, r.Note, r.URL, r.At, r.AtE)
+			if _, err := tx.Exec(`INSERT INTO rulings(eid,ruling,by,note,url,at,at_epoch) VALUES(?,?,?,?,?,?,?)`,
+				id, r.Ruling, r.By, r.Note, r.URL, r.At, r.AtE); err != nil {
+				tx.Rollback()
+				s.wmu.Unlock()
+				return nil, err
+			}
 		}
 		fingerprint(h, id, kind, x.Topic, x.Body, tags, x.Source, x.CreatedAt)
 		rep.Inserted++
+	}
+	if err := importTables(tx, extra, rep); err != nil {
+		tx.Rollback()
+		s.wmu.Unlock()
+		return nil, err
+	}
+	for _, group := range aliasLines {
+		for _, name := range group[1:] {
+			if _, err := tx.Exec(`INSERT INTO aliases(name,canon) VALUES(?,?) ON CONFLICT(name) DO NOTHING`, name, group[0]); err != nil {
+				tx.Rollback()
+				s.wmu.Unlock()
+				return nil, err
+			}
+		}
+		rep.Aliases++
 	}
 	if err := tx.Commit(); err != nil {
 		s.wmu.Unlock()
 		return nil, err
 	}
-	s.wmu.Unlock()
+	err = s.loadAliases()
+	if err == nil {
+		err = s.loadMetas()
+	}
 	s.bump()
-	s.loadMetas()
+	s.wmu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	rep.InsertMs = float64(time.Since(tIns).Microseconds()) / 1000
 	rep.Fingerprint = hex.EncodeToString(h.Sum(nil))
 
@@ -573,7 +660,7 @@ func (s *Store) Import(r io.Reader) (*ImportReport, error) {
 			rs = rs[:24]
 		}
 		q := string(rs)
-		sr, err := s.Search(SearchOpts{Q: q, Topic: e.Topic, Limit: 50, History: true, NoCache: true})
+		sr, err := s.search(SearchOpts{Q: q, Topic: e.Topic, Limit: 50, History: true, NoCache: true})
 		found := false
 		if err == nil {
 			for _, hh := range sr.Hits {
@@ -587,11 +674,6 @@ func (s *Store) Import(r io.Reader) (*ImportReport, error) {
 			rep.SelfFind++
 		} else if len(rep.Problems) < 20 {
 			rep.Problems = append(rep.Problems, fmt.Sprintf("#%d 用「%s」检索不到自己", e.ID, q))
-		}
-	}
-	for _, names := range aliasLines {
-		if _, err := s.AddAliases(names); err == nil {
-			rep.Aliases++
 		}
 	}
 	if rep.Skipped == 0 {

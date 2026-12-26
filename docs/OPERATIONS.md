@@ -33,7 +33,7 @@ D:\workspace\deploy-158-all.bat                 # 先 L5，再 InfoCollector
 **怎么算成功**：看检查结果，`l5mem active`、`healthz 200`、体检通过，**版本号是刚编译的那个**。
 
 - 登记返回 422：已知，不影响。
-- **nginx 配置每次部署都会被项目里的覆盖**（`deploy/nginx-l5mem.conf` → `/etc/nginx/sites-available/e5-l5mem.conf`）。在 158 上手改过的会丢，要改就改项目里这份。
+- 部署保留已有的 nginx 配置，首次安装才使用仓库模板。158 的网关策略可能与模板不同，排障时检查实际配置。
 - 重启只要几秒。这期间 InfoCollector 写不进来的，会自己排队补写。
 
 **手动退回上一版**：
@@ -79,7 +79,7 @@ sudo systemctl restart l5mem
 
 每天巡检时自动导出到 `backups/l5-日期.jsonl.gz`，保留 14 份。
 
-⚠ **这份备份不含标签关系、任务、心头记录**（见 HANDOVER.md 第 4 节）。要完整的，复制整个库：
+从 2026.12.26.1 起，JSONL 也包含标签关系、任务和心头记录。旧文件可以导入，缺失的三类数据不能从旧文件恢复。恢复到空库后，核对 verified 和 restored 里的各表行数。另可停服复制整库。
 
 ```bash
 sudo systemctl stop l5mem

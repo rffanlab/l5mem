@@ -176,8 +176,8 @@ Documented in full in the Chinese README and docs:
 - **Task queue** between agents: publish, claim with a lease, report back. See [docs/TASKS.md](docs/TASKS.md)
 - **Person cards and library health checks**: `l5 person`, `l5 quality`, `l5 scan`, `l5 retag`
 
-Daily backups cover entries, sources, rulings and alias groups, but not tag relations, tasks or tag usage history;
-see [docs/OPERATIONS.md](docs/OPERATIONS.md) for a full copy.
+Daily backups include entries, sources, rulings, alias groups, tag relations, tasks with leases and daily tag usage. Older exports remain readable. Clearing or reversing a denial restores entries withdrawn by that ruling while preserving manual withdrawals and superseded versions.
+See [docs/OPERATIONS.md](docs/OPERATIONS.md) for a full copy.
 
 ## How ranking works
 

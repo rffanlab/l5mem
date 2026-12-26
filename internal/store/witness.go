@@ -377,6 +377,68 @@ func (s *Store) AddWitnesses(id int64, ws []WitnessIn, caller string) (*Entry, s
 	return e, what, err
 }
 
+// inheritedRulingsTx 追溯原裁定带出的后续写入。普通检索只返回前 16 条，
+// 且旧版 clear 可能已清掉根裁定，不能只靠当前的检索结果找这些记录。
+func inheritedRulingsTx(tx *sql.Tx, ids []int64, previous string) ([]int64, error) {
+	rows, err := tx.Query(`SELECT r.eid, r.note, e.topic, e.body, p.topic, p.body
+ FROM rulings r JOIN entries e ON e.id=r.eid
+ JOIN entries p ON p.id=CAST(substr(r.note,4) AS INTEGER)
+ WHERE r.note LIKE '和 #% 是同一件事' AND r.ruling=?`, previous)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	children := map[int64][]int64{}
+	for rows.Next() {
+		var id, parent int64
+		var note, topic, body, pt, pb string
+		if err := rows.Scan(&id, &note, &topic, &body, &pt, &pb); err != nil {
+			return nil, err
+		}
+		if _, err := fmt.Sscanf(note, "和 #%d 是同一件事", &parent); err == nil && note == fmt.Sprintf("和 #%d 是同一件事", parent) {
+			// 备注也可能由用户填写，只有确为相同说法才沿这条关系继续。
+			a, b := topic+" "+body, pt+" "+pb
+			if SameClaim(a, b) && jaccard(shingles(a), shingles(b)) >= tigerJaccard() {
+				children[parent] = append(children[parent], id)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	seen := map[int64]bool{}
+	for _, id := range ids {
+		seen[id] = true
+	}
+	for i := 0; i < len(ids); i++ {
+		for _, child := range children[ids[i]] {
+			if !seen[child] {
+				seen[child] = true
+				ids = append(ids, child)
+			}
+		}
+	}
+	return ids, nil
+}
+
+// 只解除由官方辟谣造成的撤回。手动撤回、已取代的历史绝不能重新出现在检索里。
+func reconsiderTx(tx *sql.Tx, id int64, clear bool, t time.Time) error {
+	_, err := tx.Exec(`UPDATE entries SET valid_to=NULL,
+ meta=json_remove(meta,'$.retracted_by','$.retracted_at','$.retracted_reason')
+ WHERE id=? AND superseded_by IS NULL AND valid_to IS NOT NULL
+ AND json_extract(meta,'$.retracted_by')='官方裁定' AND json_extract(meta,'$.retracted_reason')='官方辟谣'`, id)
+	if err != nil || !clear {
+		return err
+	}
+	var vol string
+	if err = tx.QueryRow(`SELECT volatility FROM entries WHERE id=?`, id).Scan(&vol); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE entries SET verified=0,last_verified_by=NULL,last_verified_note=NULL,
+ last_verified_at=NULL,last_verified_epoch=NULL,recheck_epoch=? WHERE id=? AND last_verified_by='官方裁定'`, recheckFor(vol, false, t), id)
+	return err
+}
+
 // Rule 官方裁定：confirmed（证实）/ denied（辟谣）。裁定凌驾于来源个数之上。
 // cascade=true：近似重复的其他事实（同一件事的别的说法）一起裁定。返回一起被裁定的条目。
 func (s *Store) Rule(id int64, ruling, by, note, link string, cascade bool) ([]int64, error) {
@@ -396,7 +458,7 @@ func (s *Store) Rule(id int64, ruling, by, note, link string, cascade bool) ([]i
 		return nil, err
 	}
 	ids := []int64{id}
-	if cascade && ruling != "" {
+	if cascade {
 		ids = append(ids, s.nearFacts(e.Topic, e.Body, id)...)
 	}
 	s.wmu.Lock()
@@ -406,6 +468,40 @@ func (s *Store) Rule(id int64, ruling, by, note, link string, cascade bool) ([]i
 		s.wmu.Unlock()
 		return nil, err
 	}
+	if cascade {
+		// 撤销只影响同类裁定，不抹掉另有证据的独立反向裁定。
+		old := rulingTx(tx, id)
+		if old == "" && !e.Active && e.SupersededBy == nil {
+			// 旧版可能只清掉裁定，漏了恢复有效时间。
+			var official bool
+			err = tx.QueryRow(`SELECT COALESCE(json_extract(meta,'$.retracted_by')='官方裁定' AND json_extract(meta,'$.retracted_reason')='官方辟谣',0) FROM entries WHERE id=?`, id).Scan(&official)
+			if err != nil {
+				tx.Rollback()
+				s.wmu.Unlock()
+				return nil, err
+			}
+			if official {
+				old = RulingDenied
+			}
+		}
+		if ruling == "" {
+			keep := ids[:1]
+			for _, other := range ids[1:] {
+				if old != "" && rulingTx(tx, other) == old {
+					keep = append(keep, other)
+				}
+			}
+			ids = keep
+		}
+		if old != "" && old != ruling {
+			ids, err = inheritedRulingsTx(tx, ids, old)
+			if err != nil {
+				tx.Rollback()
+				s.wmu.Unlock()
+				return nil, err
+			}
+		}
+	}
 	for _, x := range ids {
 		if ruling == "" {
 			_, err = tx.Exec(`DELETE FROM rulings WHERE eid=?`, x)
@@ -414,7 +510,10 @@ func (s *Store) Rule(id int64, ruling, by, note, link string, cascade bool) ([]i
 				ON CONFLICT(eid) DO UPDATE SET ruling=excluded.ruling, by=excluded.by, note=excluded.note, url=excluded.url,
 				at=excluded.at, at_epoch=excluded.at_epoch`, x, ruling, by, note, link, fmtTime(t), t.Unix())
 		}
-		if err == nil && ruling != "" {
+		if err == nil && ruling != RulingDenied {
+			err = reconsiderTx(tx, x, ruling == "", t)
+		}
+		if err == nil {
 			_, err = settleTx(tx, x, t)
 		}
 		if err != nil {
