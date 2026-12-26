@@ -73,6 +73,27 @@ var Tools = []Tool{
 			{Name: "supersedes", Type: "array", Items: "integer", Desc: "这条取代哪些旧条目（编号）"},
 			{Name: "cites", Type: "array", Items: "integer", Desc: "这条是根据哪些旧记忆推出来的（编号）"},
 			{Name: "recheck_days", Type: "integer", Desc: "多少天后需要回头核对（预测、假设填它的期限）"},
+			{Name: "witnesses", Type: "array", Items: "string", Desc: "说过这件事的来源（链接或媒体名），source 之外的都放这里；" +
+				"独立来源（按网站算）够 3 个，L5 自动记为已核实（三人成虎）"},
+			{Name: "official", Type: "boolean", Desc: "这条就是官网 / 官方账号的原话或公告时设 true（官方证实，凌驾于来源个数）；转述的新闻不要设"},
+		}},
+	{Name: "memory_witness", Op: "witness", Title: "给一条事实补来源", Write: true,
+		Desc: "又看到别的来源报道了记忆里已有的同一件事：把来源补给那条记忆，不要另写一条。独立来源（按网站算，同一网站只算一个）" +
+			"够 3 个，L5 自动记为已核实（三人成虎）。官方辟谣过的事，来源再多也不会被核实。",
+		Params: []Param{
+			{Name: "id", Type: "integer", Desc: "记忆编号", Required: true},
+			{Name: "sources", Type: "array", Items: "string", Desc: "新的来源：链接或媒体名", Required: true},
+		}},
+	{Name: "memory_rule", Op: "rule", Title: "官方裁定", Write: true,
+		Desc: "官方（当事公司官网、官方账号、政府公告）证实或辟谣了一条记忆里的说法时用。裁定凌驾于来源个数：" +
+			"confirmed = 官方证实（已核实）；denied = 官方辟谣（撤回，之后再多来源说同一件事也不会被核实）；clear = 撤销裁定。" +
+			"默认同一件事的其他说法一起裁定。只凭媒体报道、自己的推断不要用它。",
+		Params: []Param{
+			{Name: "id", Type: "integer", Desc: "记忆编号", Required: true},
+			{Name: "ruling", Type: "string", Desc: "裁定", Required: true, Enum: []string{"confirmed", "denied", "clear"}},
+			{Name: "url", Type: "string", Desc: "官方出处链接", Required: true},
+			{Name: "note", Type: "string", Desc: "官方怎么说的，一句话"},
+			{Name: "only", Type: "boolean", Desc: "只裁定这一条，不连带同一件事的其他说法"},
 		}},
 	{Name: "memory_verify", Op: "verify", Title: "核对一条记忆", Write: true,
 		Desc: "确认一条记忆仍然成立（例如重新查过来源、用户再次确认过），会刷新它的核对时间。",
@@ -196,6 +217,11 @@ const Guide = `你可以使用团队共享的长期记忆库 L5（工具名以 m
 
 人物（memory_person）：分析新闻时，事情是人做的——先查拍板的人有没有画像，按他的性格和行事规律推他的下一步。
 画像只收能影响局势的公众人物，不收普通人。
+
+可信度：事实带可信度标签（单一来源、两个来源、N 个来源证实、官方证实、官方辟谣）。写新闻类事实时把报道它的来源都放进
+witnesses；又看到别家报道已有的同一件事，用 memory_witness 补来源，不要另写一条——独立来源够 3 个自动核实（三人成虎）。
+官方证实或辟谣时用 memory_rule（附官方链接），它凌驾于来源个数；标了「官方辟谣」的不能当事实用。
+状态会变的事（谁在任、产品出没出、收购成没成）以日期最新的那条为准，引用旧的要写明「截至某日」。
 
 纠错：发现记忆错了，有新值就 memory_add + supersedes；没有新值就 memory_retract 并写明原因。核对过仍然成立的用 memory_verify。
 
@@ -335,6 +361,19 @@ func (t *Tool) Args(raw json.RawMessage) (map[string]any, error) {
 	}
 	if t.Op == "history" && out["id"] == nil && out["topic"] == nil {
 		return nil, fmt.Errorf("id 和 topic 至少给一个")
+	}
+	switch t.Op {
+	case "add":
+		if out["official"] == true {
+			out["ruling"] = "confirmed"
+		}
+		delete(out, "official")
+	case "witness":
+		out["witnesses"] = out["sources"]
+		delete(out, "sources")
+	case "rule":
+		out["cascade"] = out["only"] != true
+		delete(out, "only")
 	}
 	if t.Op == "search" {
 		if l, ok := out["limit"].(int64); !ok || l <= 0 {

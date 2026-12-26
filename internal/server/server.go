@@ -71,7 +71,7 @@ func searchOne(st *store.Store, q req) (*store.SearchResult, error) {
 // 只读接口：经网关的浏览器页面也能用；其余接口在 HTTP 上要令牌。
 var readOnly = map[string]bool{"search": true, "msearch": true, "get": true, "history": true, "due": true, "relate": true, "tags": true,
 	"stats": true, "metrics": true, "health": true, "aliases": true, "mind": true, "links": true,
-	"person": true, "persons": true, "scan": true, "quality": true, "task": true, "tasks": true, "wander": true, "tag_links": true}
+	"person": true, "persons": true, "scan": true, "quality": true, "task": true, "tasks": true, "wander": true, "tag_links": true, "witnesses": true}
 
 // 不记使用日志的维护类命令。
 var maintenance = map[string]bool{"stats": true, "consolidate": true, "doctor": true, "repair": true, "reclassify": true,
@@ -171,6 +171,8 @@ type req struct {
 	Edits       []store.TagEdit `json:"edits"`    // retag：批量
 	Add         []string        `json:"add"`      // retag：单条
 	Remove      []string        `json:"remove"`
+	URL         string          `json:"url"`     // rule：官方出处
+	Cascade     *bool           `json:"cascade"` // rule：同一件事的其他说法一起裁定（默认是）
 	// 任务（task_*）
 	Title       string          `json:"title"`
 	Payload     json.RawMessage `json:"payload"`
@@ -513,6 +515,32 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, op string, q *
 		}
 		e, err := st.Verify(q.ID, by, q.Note)
 		return e, 0, err
+	case "witness": // 又有来源说了这件事（三人成虎：独立来源够数自动核实）
+		if r.Method != http.MethodPost {
+			return nil, http.StatusMethodNotAllowed, errors.New("witness 要用 POST")
+		}
+		ev.ID = q.ID
+		ws := q.Witnesses
+		if q.Source != "" {
+			ws = append(ws, store.WitnessIn{Source: q.Source})
+		}
+		e, what, err := st.AddWitnesses(q.ID, ws, q.Caller)
+		return map[string]any{"entry": e, "settled": what}, 0, err
+	case "witnesses":
+		ws, rul, err := st.Witnesses(q.ID)
+		return map[string]any{"id": q.ID, "witnesses": ws, "ruling": rul}, 0, err
+	case "rule": // 官方裁定：confirmed（证实）/ denied（辟谣）/ clear；凌驾于来源个数之上
+		if r.Method != http.MethodPost {
+			return nil, http.StatusMethodNotAllowed, errors.New("rule 要用 POST")
+		}
+		ev.ID = q.ID
+		by := q.By
+		if by == "" {
+			by = q.Caller
+		}
+		cascade := q.Cascade == nil || *q.Cascade
+		ids, err := st.Rule(q.ID, q.Ruling, by, q.Note, q.URL, cascade)
+		return map[string]any{"ok": err == nil, "ids": ids}, 0, err
 	case "volatility":
 		if err := st.SetVolatility(q.ID, q.Volatility); err != nil {
 			return nil, 0, err

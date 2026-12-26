@@ -30,6 +30,10 @@ type entry struct {
 	Overdue          int      `json:"overdue_days"`
 	Shared           []string `json:"shared"`
 	Via              int64    `json:"via"`
+	Credibility      *struct {
+		Level string `json:"level"`
+		Label string `json:"label"`
+	} `json:"credibility"`
 }
 
 var kindCN = map[string]string{"principle": "原则", "decision": "决策", "judgment": "判断", "lesson": "教训", "fact": "事实", "memo": "备忘"}
@@ -59,6 +63,9 @@ func (e *entry) status() string {
 	}
 	if !e.Verified {
 		st = append(st, "未核实")
+	}
+	if c := e.Credibility; c != nil && c.Level != "" && c.Level != "none" && e.Kind == "fact" {
+		st = append(st, c.Label)
 	}
 	if e.Stale {
 		if e.Overdue > 0 {
@@ -151,12 +158,30 @@ func Format(op string, raw json.RawMessage) string {
 			Existed    bool    `json:"existed"`
 			Volatility string  `json:"volatility"`
 			Superseded []int64 `json:"superseded"`
+			Corrob     []int64 `json:"corroborates"`
+			Settled    string  `json:"settled"`
 		}
 		if json.Unmarshal(raw, &r) != nil || r.ID == 0 {
 			break
 		}
+		tiger := ""
+		if len(r.Corrob) > 0 {
+			var ids []string
+			for _, x := range r.Corrob {
+				ids = append(ids, fmt.Sprintf("#%d", x))
+			}
+			tiger += "和 " + strings.Join(ids, "、") + " 是同一件事，来源已合并。"
+		}
+		switch r.Settled {
+		case "corroborated":
+			tiger += "独立来源够数，已自动核实（三人成虎）。"
+		case "confirmed":
+			tiger += "已记为官方证实。"
+		case "denied":
+			tiger += "这件事官方辟谣过，这条已撤回。"
+		}
 		if r.Existed {
-			return fmt.Sprintf("同样的内容已经存在（#%d），没有重复写入。", r.ID)
+			return fmt.Sprintf("同样的内容已经存在（#%d），没有重复写入。", r.ID) + tiger
 		}
 		s := fmt.Sprintf("已写入 #%d（生命周期 %s）。", r.ID, r.Volatility)
 		if len(r.Superseded) > 0 {
@@ -166,7 +191,30 @@ func Format(op string, raw json.RawMessage) string {
 			}
 			s += "取代了 " + strings.Join(ids, "、") + "（旧值保留在历史里）。"
 		}
-		return s
+		return s + tiger
+	case "witness":
+		var r struct {
+			Entry   entry  `json:"entry"`
+			Settled string `json:"settled"`
+		}
+		if json.Unmarshal(raw, &r) == nil && r.Entry.ID > 0 {
+			s := "来源已补上：" + r.Entry.line(200)
+			if r.Settled == "corroborated" {
+				s += "\n独立来源够数，已自动核实（三人成虎）。"
+			}
+			return s
+		}
+	case "rule":
+		var r struct {
+			IDs []int64 `json:"ids"`
+		}
+		if json.Unmarshal(raw, &r) == nil {
+			var ids []string
+			for _, x := range r.IDs {
+				ids = append(ids, fmt.Sprintf("#%d", x))
+			}
+			return fmt.Sprintf("已裁定 %d 条：%s（同一件事的其他说法一起）。", len(r.IDs), strings.Join(ids, "、"))
+		}
 	case "verify":
 		var e entry
 		if json.Unmarshal(raw, &e) == nil && e.ID > 0 {

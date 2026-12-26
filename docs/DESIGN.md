@@ -2,6 +2,8 @@
 
 设计来源：《第五层记忆（L5）设计逻辑》v2.6（牛马一号汇总）。这里按章节说明 Go 版怎么落地、哪里有改动。
 
+> 写于 2026-11-17 第一版。之后加的功能（可信度、相关度、标签关系、漫游、任务等）不在这里，整体结构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
 ## 存储（设计第 2 节）
 
 - `entries` 一行一条：内容组（kind/topic/body/tags/source）、时间组（created_at 人读 + created_epoch 机读）、

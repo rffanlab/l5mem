@@ -256,7 +256,50 @@ func (s *Store) Consolidate() (*ConsolidateReport, error) {
 
 // ---------------- 导出 / 导入（无损迁移：指纹断言 + 回读自检） ----------------
 
+// 来源和官方裁定（三人成虎）跟着每条记忆一起导出，不计入指纹。
+type exportWitness struct {
+	Src      string `json:"src"`
+	URL      string `json:"url,omitempty"`
+	Caller   string `json:"caller,omitempty"`
+	Official int    `json:"official,omitempty"`
+	At       int64  `json:"at"`
+}
+
+type exportRuling struct {
+	Ruling string `json:"ruling"`
+	By     string `json:"by,omitempty"`
+	Note   string `json:"note,omitempty"`
+	URL    string `json:"url,omitempty"`
+	At     string `json:"at"`
+	AtE    int64  `json:"at_epoch"`
+}
+
+func (s *Store) allWitnesses() (map[int64][]exportWitness, map[int64]*exportRuling) {
+	ws := map[int64][]exportWitness{}
+	if rows, err := s.db.Query(`SELECT eid,src,url,caller,official,at_epoch FROM witnesses ORDER BY eid, at_epoch`); err == nil {
+		for rows.Next() {
+			var id int64
+			var w exportWitness
+			rows.Scan(&id, &w.Src, &w.URL, &w.Caller, &w.Official, &w.At)
+			ws[id] = append(ws[id], w)
+		}
+		rows.Close()
+	}
+	rs := map[int64]*exportRuling{}
+	if rows, err := s.db.Query(`SELECT eid,ruling,by,note,url,at,at_epoch FROM rulings`); err == nil {
+		for rows.Next() {
+			var id int64
+			var r exportRuling
+			rows.Scan(&id, &r.Ruling, &r.By, &r.Note, &r.URL, &r.At, &r.AtE)
+			rs[id] = &r
+		}
+		rows.Close()
+	}
+	return ws, rs
+}
+
 func (s *Store) Export(w io.Writer) (int, string, error) {
+	wits, ruls := s.allWitnesses()
 	rows, err := s.db.Query(`SELECT ` + entryCols + `,volatility_explicit,COALESCE(last_verified_epoch,0) FROM entries ORDER BY id`)
 	if err != nil {
 		return 0, "", err
@@ -291,6 +334,12 @@ func (s *Store) Export(w io.Writer) (int, string, error) {
 		}
 		if recheck.Valid {
 			rec["recheck_epoch"] = recheck.Int64
+		}
+		if x := wits[e.ID]; len(x) > 0 {
+			rec["witnesses"] = x
+		}
+		if x := ruls[e.ID]; x != nil {
+			rec["ruling"] = x
 		}
 		fingerprint(h, e.ID, e.Kind, e.Topic, e.Body, tags, e.Source, e.CreatedAt)
 		if err := enc.Encode(rec); err != nil {
@@ -355,6 +404,8 @@ type importRec struct {
 	LastVerifiedNote   string          `json:"last_verified_note"`
 	UseCount           int             `json:"use_count"`
 	Meta               json.RawMessage `json:"meta"`
+	Witnesses          []exportWitness `json:"witnesses"`
+	Ruling             *exportRuling   `json:"ruling"`
 }
 
 func (r *importRec) tagString() string {
@@ -473,6 +524,14 @@ func (s *Store) Import(r io.Reader) (*ImportReport, error) {
 			tx.Rollback()
 			s.wmu.Unlock()
 			return nil, err
+		}
+		for _, w := range x.Witnesses {
+			tx.Exec(`INSERT OR IGNORE INTO witnesses(eid,src,url,caller,official,at_epoch) VALUES(?,?,?,?,?,?)`,
+				id, w.Src, w.URL, w.Caller, w.Official, w.At)
+		}
+		if r := x.Ruling; r != nil {
+			tx.Exec(`INSERT OR REPLACE INTO rulings(eid,ruling,by,note,url,at,at_epoch) VALUES(?,?,?,?,?,?,?)`,
+				id, r.Ruling, r.By, r.Note, r.URL, r.At, r.AtE)
 		}
 		fingerprint(h, id, kind, x.Topic, x.Body, tags, x.Source, x.CreatedAt)
 		rep.Inserted++

@@ -55,11 +55,26 @@ func main() {
 			fmt.Printf("已连上 %s（服务端版本 %v），调用方 %s，%s\n", c.Via, h["version"], c.Caller,
 				map[bool]string{true: "可以写入", false: "只读（没配 L5_TOKEN）"}[c.CanWrite()])
 			return
+		case "install": // 换新版：正在运行的旧版被占用也能换
+			if len(os.Args) < 3 {
+				fmt.Fprintln(os.Stderr, "用法：新版l5mcp install <客户端配置里写的 l5mcp 路径>")
+				os.Exit(2)
+			}
+			if err := install(os.Args[2]); err != nil {
+				fmt.Fprintln(os.Stderr, "安装失败：", err)
+				os.Exit(1)
+			}
+			return
+		case "ps": // 正在跑的 l5mcp 和启动它们的客户端
+			listInstances()
+			return
 		default:
-			fmt.Fprintln(os.Stderr, "用法：l5mcp（由 MCP 客户端启动）| l5mcp check | l5mcp version")
+			fmt.Fprintln(os.Stderr, "用法：l5mcp（由 MCP 客户端启动）| l5mcp check | l5mcp version | l5mcp ps | 新版l5mcp install <路径>")
 			os.Exit(2)
 		}
 	}
+	cleanupOld()
+	watchParent() // 客户端没了就退出，不留孤儿进程占着 exe
 	c := client.New()
 	if os.Getenv("L5_CALLER") == "" {
 		c.Caller = "mcp"

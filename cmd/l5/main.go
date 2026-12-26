@@ -42,6 +42,14 @@ const usage = `L5 记忆库 %s
   l5 verify <id> [--note 怎么核的]     核对过，重新计时
   l5 vol <id> stable|slow|volatile    手动改生命周期
 
+三人成虎（来源个数）和官方裁定：
+  l5 add … --witness 链接1,链接2 [--official]   写入时带上说过这件事的来源；--official：这就是官方说法（官方证实）
+  l5 witness <id> <来源链接或名字>…   又有来源说了这件事。独立来源（按网站，X/微博/抖音按账号）够 L5_TIGER_N 个（默认 3）自动核实
+  l5 witnesses <id>                  看有哪些来源、官方怎么裁定的
+  l5 rule <id> confirmed|denied|clear [--note 说明] [--url 官方出处] [--only]
+       官方证实 / 官方辟谣，凌驾于来源个数之上；辟谣的撤回，之后再多来源说同一件事也不会被核实。
+       默认同一件事的其他说法一起裁定，--only 只裁这一条
+
 查：
   l5 search <词…> [-n 8] [-k 类型] [--tag 标签] [--topic 主题前缀] [--since 7d|2026-11-01] [--until 日期] [--history] [--explain] [--no-fold]
   l5 get <id>      l5 history <id|主题>      l5 relate <id> [-n 8]
@@ -271,6 +279,14 @@ func runClient(args []string) error {
 			in.RecheckDays = d
 		}
 		in.Cites = ids(a.get("cites", ""))
+		for _, w := range strings.Split(a.get("witness", ""), ",") {
+			if w = strings.TrimSpace(w); w != "" {
+				in.Witnesses = append(in.Witnesses, store.WitnessIn{Source: w})
+			}
+		}
+		if a.has("official") {
+			in.Ruling = store.RulingConfirmed
+		}
 		body = in
 	case "search", "s":
 		op = "search"
@@ -389,6 +405,30 @@ func runClient(args []string) error {
 			return err
 		}
 		body = map[string]any{"id": id, "note": a.get("note", ""), "by": a.get("by", "")}
+	case "witness":
+		id, err := a.id(0)
+		if err != nil || len(a.pos) < 2 {
+			return fmt.Errorf("用法：l5 witness <id> <来源链接或名字>…")
+		}
+		ws := []store.WitnessIn{}
+		for _, x := range a.pos[1:] {
+			ws = append(ws, store.WitnessIn{Source: x})
+		}
+		body = map[string]any{"id": id, "witnesses": ws}
+	case "witnesses":
+		id, err := a.id(0)
+		if err != nil {
+			return err
+		}
+		q.Set("id", strconv.FormatInt(id, 10))
+	case "rule":
+		id, err := a.id(0)
+		if err != nil || len(a.pos) < 2 {
+			return fmt.Errorf("用法：l5 rule <id> confirmed|denied|clear [--note 说明] [--url 官方出处] [--only]")
+		}
+		cascade := !a.has("only")
+		body = map[string]any{"id": id, "ruling": a.pos[1], "note": a.get("note", ""), "url": a.get("url", ""),
+			"cascade": cascade}
 	case "vol", "volatility":
 		op = "volatility"
 		id, err := a.id(0)
@@ -524,6 +564,9 @@ func line(e *store.Entry) string {
 	if !e.Verified {
 		flags = append(flags, "未核实")
 	}
+	if c := e.Credibility; c != nil && c.Level != "none" {
+		flags = append(flags, c.Label)
+	}
 	tags := ""
 	if len(e.Tags) > 0 {
 		tags = "  #" + strings.Join(e.Tags, " #")
@@ -618,6 +661,42 @@ func pretty(op string, raw json.RawMessage, d time.Duration) error {
 			extra += "，放弃了太泛的标签：" + strings.Join(r.HubTags, "、")
 		}
 		fmt.Printf("— %d 条，服务端 %.2f ms%s\n", len(r.Hits), r.Ms, extra)
+	case "witness":
+		var r struct {
+			Entry   *store.Entry `json:"entry"`
+			Settled string       `json:"settled"`
+		}
+		json.Unmarshal(raw, &r)
+		if r.Entry != nil {
+			fmt.Println(line(r.Entry))
+		}
+		if r.Settled == "corroborated" {
+			fmt.Println("      独立来源够数了，已自动核实（三人成虎）")
+		}
+	case "witnesses":
+		var r struct {
+			Witnesses []store.Witness `json:"witnesses"`
+			Ruling    *store.Ruling   `json:"ruling"`
+		}
+		json.Unmarshal(raw, &r)
+		if r.Ruling != nil {
+			lab := map[string]string{"confirmed": "官方证实", "denied": "官方辟谣"}[r.Ruling.Ruling]
+			fmt.Printf("裁定：%s（%s %s）%s %s\n", lab, r.Ruling.At, r.Ruling.By, r.Ruling.Note, r.Ruling.URL)
+		}
+		fmt.Printf("%d 个独立来源：\n", len(r.Witnesses))
+		for _, w := range r.Witnesses {
+			off := ""
+			if w.Official {
+				off = "（官方）"
+			}
+			fmt.Printf("  %s%s  %s  %s %s\n", w.Src, off, w.URL, w.At, w.Caller)
+		}
+	case "rule":
+		var r struct {
+			IDs []int64 `json:"ids"`
+		}
+		json.Unmarshal(raw, &r)
+		fmt.Printf("已裁定 %d 条：%v\n", len(r.IDs), r.IDs)
 	case "get", "verify", "volatility":
 		var e store.Entry
 		json.Unmarshal(raw, &e)

@@ -34,9 +34,10 @@ type Entry struct {
 	ContentHash      string          `json:"content_hash"`
 	Meta             json.RawMessage `json:"meta,omitempty"`
 	// 派生
-	Active  bool `json:"active"`
-	Stale   bool `json:"stale,omitempty"` // 到了核对期还没核
-	Overdue int  `json:"overdue_days,omitempty"`
+	Active      bool         `json:"active"`
+	Credibility *Credibility `json:"credibility,omitempty"` // 来源个数 + 官方裁定（三人成虎）
+	Stale       bool         `json:"stale,omitempty"`       // 到了核对期还没核
+	Overdue     int          `json:"overdue_days,omitempty"`
 }
 
 // AddInput 写入参数。
@@ -57,6 +58,10 @@ type AddInput struct {
 	RecheckDays int `json:"recheck_days"`
 	// Cites：这条是拿哪几条旧记忆推出来的。被引用的记忆，它们的标签算「被想起」一次（心头的激活度 +3）。
 	Cites []int64 `json:"cites"`
+	// Witnesses：说过这件事的来源（source 字段本身也算一个）。独立来源够 L5_TIGER_N 个（默认 3）自动核实。
+	Witnesses []WitnessIn `json:"witnesses"`
+	// Ruling：写的就是官方的说法时填 confirmed（官方证实）；denied 用 rule 接口打在被辟谣的那条上。
+	Ruling string `json:"ruling"`
 }
 
 // AddResult：Existed=true 表示内容已存在（幂等），返回原条目 id。
@@ -66,6 +71,10 @@ type AddResult struct {
 	Volatility string  `json:"volatility"`
 	Superseded []int64 `json:"superseded,omitempty"`
 	Retagged   bool    `json:"retagged,omitempty"`
+	// 三人成虎
+	Witnesses    int     `json:"witnesses,omitempty"`    // 这次新记下的来源个数
+	Corroborates []int64 `json:"corroborates,omitempty"` // 和哪些旧事实是同一件事（互相作证）
+	Settled      string  `json:"settled,omitempty"`      // corroborated（够数自动核实）/ confirmed / denied（同一件事官方辟谣过，一进来就撤回）
 }
 
 // retag 换标签并重建这一条的索引（调用方持有写锁）。
@@ -192,6 +201,17 @@ func (s *Store) Add(in AddInput) (*AddResult, error) {
 	}
 	hash := ContentHash(kind, topic, body)
 	verified := !in.Unverified
+	ws := append([]WitnessIn{}, in.Witnesses...)
+	if src := strings.TrimSpace(in.Source); src != "" {
+		ws = append(ws, WitnessIn{Source: src, Official: strings.EqualFold(in.Ruling, RulingConfirmed)})
+	}
+	var near []int64
+	if kind == "fact" {
+		var have int64
+		if s.db.QueryRow(`SELECT id FROM entries WHERE content_hash=?`, hash).Scan(&have) != nil { // 新内容才找同一件事
+			near = s.nearFacts(topic, body, 0)
+		}
+	}
 
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -208,6 +228,32 @@ func (s *Store) Add(in AddInput) (*AddResult, error) {
 				return nil, err
 			}
 			res.Retagged = true
+		}
+		if len(ws) > 0 || in.Ruling != "" {
+			tx, err := s.db.Begin()
+			if err != nil {
+				return nil, err
+			}
+			n, err := witnessesTx(tx, existing, ws, in.Caller, t)
+			if err == nil && strings.EqualFold(in.Ruling, RulingConfirmed) {
+				_, err = tx.Exec(`INSERT OR IGNORE INTO rulings(eid,ruling,by,note,url,at,at_epoch) VALUES(?,?,?,?,?,?,?)`,
+					existing, RulingConfirmed, in.Caller, "写入时注明是官方说法", in.Source, fmtTime(t), t.Unix())
+			}
+			if err == nil {
+				res.Settled, err = settleTx(tx, existing, t)
+			}
+			if err != nil {
+				tx.Rollback()
+				return nil, err
+			}
+			if err := tx.Commit(); err != nil {
+				return nil, err
+			}
+			res.Witnesses = n
+			if n > 0 || res.Settled != "" {
+				s.bump()
+				s.refreshMetas(existing)
+			}
 		}
 		if len(in.Supersedes) > 0 {
 			tx, err := s.db.Begin()
@@ -260,15 +306,62 @@ func (s *Store) Add(in AddInput) (*AddResult, error) {
 			return nil, err
 		}
 		res.Superseded = done
+		if err := copyWitnessesTx(tx, done, id); err != nil { // 同一件事的新进展：说过它的来源还算数
+			return nil, err
+		}
+	}
+	if res.Witnesses, err = witnessesTx(tx, id, ws, in.Caller, t); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(in.Ruling, RulingConfirmed) {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO rulings(eid,ruling,by,note,url,at,at_epoch) VALUES(?,?,?,?,?,?,?)`,
+			id, RulingConfirmed, in.Caller, "写入时注明是官方说法", in.Source, fmtTime(t), t.Unix()); err != nil {
+			return nil, err
+		}
+	}
+	touched := []int64{}
+	for _, n := range near { // 同一件事的另一种说法：互相作证；官方对那条有裁定的，这条照办
+		if containsID(res.Superseded, n) {
+			continue
+		}
+		if err := copyWitnessesTx(tx, []int64{n}, id); err != nil {
+			return nil, err
+		}
+		if err := copyWitnessesTx(tx, []int64{id}, n); err != nil {
+			return nil, err
+		}
+		if r := rulingTx(tx, n); r != "" && rulingTx(tx, id) == "" {
+			if _, err := tx.Exec(`INSERT INTO rulings(eid,ruling,by,note,url,at,at_epoch) SELECT ?,ruling,by,?,url,?,? FROM rulings WHERE eid=?`,
+				id, fmt.Sprintf("和 #%d 是同一件事", n), fmtTime(t), t.Unix(), n); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := settleTx(tx, n, t); err != nil {
+			return nil, err
+		}
+		res.Corroborates = append(res.Corroborates, n)
+		touched = append(touched, n)
+	}
+	if res.Settled, err = settleTx(tx, id, t); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	s.bump()
-	s.refreshMetas(append(res.Superseded, id)...)
+	s.refreshMetas(append(append(res.Superseded, touched...), id)...)
 	s.useTags(tags, useWrite, t)
 	s.useEntries(in.Cites, useCite)
 	return res, nil
+}
+
+func containsID(xs []int64, x int64) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }
 
 func boolInt(b bool) int {
@@ -454,6 +547,9 @@ func (s *Store) Get(id int64) (*Entry, error) {
 	e, err := scanEntry(s.db.QueryRow(`SELECT `+entryCols+` FROM entries WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
+	}
+	if err == nil {
+		s.attachCred(e)
 	}
 	return e, err
 }

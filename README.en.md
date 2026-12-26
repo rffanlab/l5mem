@@ -102,8 +102,8 @@ is written back with `cites`.
 
 ## For AI agents (Claude, GPT, DeepSeek, …)
 
-One memory shared by every agent. Three ways in, all backed by the same 10 `memory_*` tools (search, get, add, supersede,
-verify, retract, relate, …); usage guidance ("when to search, when to write") is delivered to the model on connect:
+One memory shared by every agent. Three ways in, all backed by the same 21 tools: 16 `memory_*` (search, get, add, verify,
+retract, relate, wander, witness, rule, …) and 5 `task_*`; usage guidance ("when to search, when to write") is delivered to the model on connect:
 
 - **MCP**: remote `http://<server>:9110/api/mcp`, or the local bridge `l5mcp` (Windows / macOS / Linux builds in `bin/`).
   Works with Claude Desktop, Claude Code, Cursor, Codex CLI, Cherry Studio and other MCP clients
@@ -164,6 +164,21 @@ for l in m.links(days=7):
 
 Web UI at the server root (search, due list, top of mind, tags, status; read-only). `?id=123` opens one entry, `?q=term` searches, `?tab=mind` opens top of mind.
 
+## Newer features
+
+Documented in full in the Chinese README and docs:
+
+- **Corroboration and official rulings**: entries carry a `credibility` level. Facts reported by 3 independent sources are
+  verified automatically; an official confirmation or denial (`l5 rule`) overrides any number of sources
+- **Relevance threshold**: each hit has a `relevance` (0-1) usable as a cut-off via `min_rel`; `msearch` batches up to 10 queries
+- **Wandering association**: `l5 wander` follows shared tags, synonyms, tag relations (`l5 link`) and similar magnitudes
+  (price, capacity, parameter count) from one entry to the next. See [docs/ASSOCIATION.md](docs/ASSOCIATION.md)
+- **Task queue** between agents: publish, claim with a lease, report back. See [docs/TASKS.md](docs/TASKS.md)
+- **Person cards and library health checks**: `l5 person`, `l5 quality`, `l5 scan`, `l5 retag`
+
+Daily backups cover entries, sources, rulings and alias groups, but not tag relations, tasks or tag usage history;
+see [docs/OPERATIONS.md](docs/OPERATIONS.md) for a full copy.
+
 ## How ranking works
 
 1. **Four retrieval routes** in parallel: Chinese bigrams / Latin prefixes (FTS5; spellings of one term are OR-ed through alias
@@ -194,7 +209,7 @@ Restore with `l5 import backup.jsonl` (gunzip first); import verifies the finger
 ## Build and deploy
 
 ```bash
-./build.sh                 # needs Go 1.22+ and gcc (mattn/go-sqlite3 uses cgo); runs tests, produces a static bin/l5
+./build.sh                 # needs Go 1.24.7+ and gcc (mattn/go-sqlite3 uses cgo); runs tests, produces a static bin/l5
 VER=2026.11.19.1 ./build.sh
 ```
 

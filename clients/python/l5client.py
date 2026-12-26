@@ -87,17 +87,24 @@ class L5:
     # ---- 写 ----
     def add(self, topic: str, body: str, kind: str = "fact", tags=None, source: str = "", volatility: str = "",
             unverified: bool = False, supersedes=None, meta: dict | None = None, created_at: str = "",
-            recheck_days: int = 0, cites=None) -> dict:
+            recheck_days: int = 0, cites=None, witnesses=None, ruling: str = "") -> dict:
         """返回 {"id", "existed", "volatility", "superseded"}；内容相同重复写入返回 existed=True。
         created_at（"YYYY-MM-DD HH:MM:SS"，本地时间）：补录旧资料时用资料本来的时间。
         recheck_days：自定多少天后到期核对（例如「60 天内见分晓」的假设填 60）。
-        cites：这条是拿哪几条旧记忆推出来的（id 列表）；被引用的记忆算「被想起」，进 mind()。"""
+        cites：这条是拿哪几条旧记忆推出来的（id 列表）；被引用的记忆算「被想起」，进 mind()。
+        witnesses：说过这件事的来源（链接或名字，或 {"source", "official"}）；source 本身也算一个。
+          独立来源（按网站，X/微博/抖音按账号）够 L5_TIGER_N 个（默认 3）自动核实——三人成虎。
+        ruling="confirmed"：写的就是官方说法（官方证实，凌驾于来源个数）。
+        返回里多了 witnesses（新记的来源数）、corroborates（和哪些旧事实是同一件事）、settled。"""
         return self.call("add", body={"topic": topic, "body": body, "kind": kind, "tags": list(tags or []), "source": source,
                                       "volatility": volatility, "unverified": unverified,
                                       "supersedes": [int(x) for x in (supersedes or [])], "meta": meta or {},
                                       "caller": self.caller, **({"created_at": created_at} if created_at else {}),
                                       **({"recheck_days": int(recheck_days)} if recheck_days else {}),
-                                      **({"cites": [int(x) for x in cites]} if cites else {})})
+                                      **({"cites": [int(x) for x in cites]} if cites else {}),
+                                      **({"witnesses": [w if isinstance(w, dict) else {"source": str(w)} for w in witnesses]}
+                                         if witnesses else {}),
+                                      **({"ruling": ruling} if ruling else {})})
 
     def supersede(self, old: int, new: int) -> dict:
         return self.call("supersede", body={"old": int(old), "new": int(new)})
@@ -107,6 +114,21 @@ class L5:
 
     def verify(self, id: int, note: str = "", by: str = "") -> dict:
         return self.call("verify", body={"id": int(id), "note": note, "by": by or self.caller})
+
+    # ---- 三人成虎 / 官方裁定 ----
+    def witness(self, id: int, *sources) -> dict:
+        """又有来源说了这件事：{"entry", "settled"}；settled == "corroborated" 表示够数自动核实了。"""
+        return self.call("witness", body={"id": int(id), "witnesses": [s if isinstance(s, dict) else {"source": str(s)}
+                                                                         for s in sources]})
+
+    def witnesses(self, id: int) -> dict:
+        """{"witnesses": [{"src", "url", "caller", "official", "at"}], "ruling": {...} 或 None}"""
+        return self.call("witnesses", {"id": int(id)})
+
+    def rule(self, id: int, ruling: str, note: str = "", url: str = "", cascade: bool = True) -> dict:
+        """官方裁定：confirmed（证实）/ denied（辟谣，撤回且以后再多来源也翻不了）/ clear。
+        cascade：同一件事的其他说法一起裁定。返回 {"ids": [...]}。"""
+        return self.call("rule", body={"id": int(id), "ruling": ruling, "note": note, "url": url, "cascade": cascade})
 
     # ---- 查 ----
     def search(self, q: str, limit: int = 8, kind: str = "", tag: str = "", topic_prefix: str = "",

@@ -12,7 +12,7 @@
 - **可审计**：谁在什么时候写的、谁核对过、被谁取代、为什么撤回，全部留痕；每天自动备份
 - **一处写，到处用**：本机走 Unix socket（免令牌），远程走 HTTP（写入要令牌），网页只读浏览
 
-设计说明见 [docs/DESIGN.md](docs/DESIGN.md)，基准见 [BENCH.md](BENCH.md)，
+**接手开发先读 [AGENTS.md](AGENTS.md)**。设计说明见 [docs/DESIGN.md](docs/DESIGN.md)，基准见 [BENCH.md](BENCH.md)，
 「拿新信息和长期记忆一起思考」的方法见 [docs/REFLECT_METHOD.md](docs/REFLECT_METHOD.md)。
 
 ## 记忆长什么样
@@ -98,7 +98,7 @@ l5 add "推论" "……" -k judgment --cites 12,15   # 这条是拿 #12、#15 �
 
 ## 给智能体用（Claude、GPT、DeepSeek……）
 
-一份记忆所有智能体共用。三种接法，背后是同一套 10 个 `memory_*` 工具（检索、读取、写入、取代、核对、撤回、联想……），
+一份记忆所有智能体共用。三种接法，背后是同一套 21 个工具：16 个 `memory_*`（检索、读取、写入、核对、撤回、联想、漫游、补来源、官方裁定……）和 5 个 `task_*`（派活），
 连接时自动把「什么时候查、什么时候写」的使用说明带给模型：
 
 - **MCP**：远程 `http://<服务器>:9110/api/mcp`，或本机桥 `l5mcp`（`bin/` 里有 Windows / macOS / Linux 版）。
@@ -158,11 +158,38 @@ for l in m.links(days=7):
 | aliases | GET 列出；POST `{"names": [...]}` 建组 / 合并；POST `{"name": x}` 移出 | 同义词组 |
 | get / history / relate | id（history 也可 topic） | |
 | supersede / retract / verify / volatility | old,new / id,reason / id,note / id,volatility | |
+| witness / witnesses / rule | id,witnesses / id / id,ruling,note,url,cascade | 三人成虎和官方裁定（见上文） |
 | due / tags / stats / metrics | days / limit / - / since_last, since_hours | |
 | consolidate / doctor / repair / reclassify / watch | | 维护（watch = 每日巡检，没发现就 silent） |
 | export / import | - / JSONL 正文 | 无损迁移：指纹 + 回读自检；同义词组一起导出导入 |
 
 网页：服务地址根路径（检索、待核对、心头、标签、运行状态；只读），`?id=123` 直接打开某条，`?q=词` 直接检索，`?tab=mind` 直接看心头。
+
+## 三人成虎和官方裁定
+
+事实类记忆有「可信度」，检索结果和 `get` 里的 `credibility` 字段：
+
+| level | 意思 |
+|---|---|
+| official_confirmed | 官方证实（官网 / 官方账号说的，或人工裁定）：定论 |
+| official_denied | 官方辟谣：已撤回，之后再多来源说同一件事也不会被核实 |
+| corroborated | 独立来源够 `L5_TIGER_N` 个（默认 3）：自动记为已核实，核实人「三人成虎」 |
+| two / single / none | 两个 / 一个 / 没有来源 |
+
+- **来源**：写入时 `witnesses` 带上说过这件事的来源（链接或名字），`source` 本身也算一个。
+  独立来源按网站算，同一网站说十遍只算一个；X、微博、抖音、B 站、Reddit 等按账号算；内网地址不算。
+- **同一件事换个说法**：写入事实时会找近似重复的旧事实（不同智能体各写了一条也行），双方互相作证、来源合并。
+  说法相反的（一句有「推迟 / 否认 / 传闻」一句没有）、数字对不上的（6.2 和 6.3、2 纳米和 3 纳米）不算同一件事。
+- **新值取代旧值**：旧值的来源带到新值上。
+- **官方裁定凌驾于来源个数**：`rule <id> confirmed|denied`，默认同一件事的其他说法一起裁定。
+  写入时 `ruling: "confirmed"` 表示这条就是官方说法。辟谣过的事，以后再写进来的同样说法一进来就撤回。
+
+```bash
+l5 add "X9 芯片" "某公司下月发布 X9" --witness https://36kr.com/p/1,https://ithome.com/0/1.htm --unverified
+l5 witness 12 https://x.com/leaker/status/5        # 第三个独立来源：自动核实
+l5 witnesses 12                                   # 有哪些来源、官方怎么裁定
+l5 rule 12 denied --note "官方声明不实" --url https://x9corp.com/statement
+```
 
 ## 检索是怎么排的
 
@@ -184,7 +211,8 @@ for l in m.links(days=7):
 
 - 回写访问计数；逾期 7 天以上没核对的升级提醒
 - 体检（索引一致性等）；使用日报增量（谁在用、p50/p95、标签命中率）
-- **自动备份**：全库（含同义词组）导出到 `<数据目录>/backups/l5-日期.jsonl.gz`，保留最近 `L5_BACKUP_KEEP` 份
+- **自动备份**：记忆、来源、裁定、同义词组导出到 `<数据目录>/backups/l5-日期.jsonl.gz`，保留最近 `L5_BACKUP_KEEP` 份。
+  **不含标签关系、任务和心头记录**，完整备份见 [docs/OPERATIONS.md](docs/OPERATIONS.md)
 - 报告存 `reports/日期.json`；有发现时 POST 到 `L5_NOTIFY_URL`，没发现一字不发
 
 恢复：`l5 import 备份.jsonl`（`.gz` 先解压），导入后会核对指纹并抽样回读自检。
@@ -192,7 +220,7 @@ for l in m.links(days=7):
 ## 编译与部署
 
 ```bash
-./build.sh            # 需要 Go 1.22+ 和 gcc（mattn/go-sqlite3 是 cgo）；跑测试并生成静态链接的 bin/l5
+./build.sh            # 需要 Go 1.24.7+ 和 gcc（mattn/go-sqlite3 是 cgo）；跑测试并生成静态链接的 bin/l5
 VER=2026.11.19.1 ./build.sh
 ```
 
@@ -215,6 +243,8 @@ Windows 上运行 `deploy\deploy-158.bat`，会打包 `bin/l5` 和 `deploy/`、�
 | L5_NOTIFY_URL | 空 | 巡检有发现时 POST JSON 到这里 |
 | L5_W_LEX / L5_W_PROX / L5_W_REC / L5_W_IMP | 0.45 / 0.15 / 0.25 / 0.15 | 排序权重 |
 | L5_HALF_LIFE_DAYS | 30 | 新鲜度半衰期 |
+| L5_TIGER_N | 3 | 几个独立来源都这么说就自动核实（三人成虎） |
+| L5_TIGER_JACCARD | 0.62 | 多像算「同一件事的另一种说法」（相邻字对 Jaccard） |
 | L5_STABLE_FLAT | 1 | 长期记忆不随时间衰减；设 0 恢复统一衰减 |
 | L5_MIND_STOP | 空 | 不参与心头和新连接的标签（逗号分隔，追加到默认的系统标签之后） |
 | L5_TAG_BOOST | 0.10 | 查询词正好是标签名时的额外加分；使用日报判定「乱打标签」时设 0 |

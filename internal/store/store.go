@@ -185,6 +185,9 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(facetSchema + tagLinkSchema); err != nil {
 		return fmt.Errorf("建量级/标签关系表失败：%w", err)
 	}
+	if _, err := s.db.Exec(witnessSchema); err != nil {
+		return fmt.Errorf("建来源/裁定表失败：%w", err)
+	}
 	if err := s.migrateTasks(); err != nil {
 		return fmt.Errorf("建任务表失败：%w", err)
 	}

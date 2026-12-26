@@ -582,6 +582,11 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 			}
 		}
 		rows.Close()
+		cred := make([]*Entry, 0, len(full))
+		for _, e := range full {
+			cred = append(cred, e)
+		}
+		s.attachCred(cred...)
 	}
 	mark("load")
 	termW := termWeights(termDF, len(s.metas))
