@@ -226,7 +226,7 @@ VER=2026.11.19.1 ./build.sh
 
 `bin/l5` 是静态链接的 x86_64 Linux 程序，拷到任何 Linux 都能跑。
 
-`deploy/` 里是部署到一台 E5 管理的服务器的示例（systemd + Nginx + 注册到 E5 Manager）：
+以下是历史 E5 环境的示例。2026-12-27 共享库迁移后，禁止对正式环境执行这套旧 158 脚本。请先读 [运维说明](docs/OPERATIONS.md)。
 Windows 上运行 `deploy\deploy-158.bat`，会打包 `bin/l5` 和 `deploy/`、上传、执行 `deploy-l5mem.sh`
 （幂等，失败自动回滚，不动数据）。首次部署生成写入令牌，保存在服务器的 `/etc/e5-runtime/l5mem.env`。
 
